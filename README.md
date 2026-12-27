@@ -107,6 +107,7 @@ dune_ger.sup
 ## Changelog
 ### 0.1.3 (softerist fork)
 - grey subtitle text (as drawn on UHD discs) is binarized with an adaptive threshold instead of being blanked before OCR; white text is binarized exactly as before
+- music notes (♪ ♫) are found in the image by their shape and put back into the text; Tesseract's models have no such sign and read `J`, `~` or `£` instead. Images without a note are read exactly as before. Needs Tesseract 4.1 or newer
 - pillow pin relaxed to `>=12.1.1,<13`
 
 ### 0.1.3

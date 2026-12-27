@@ -12,6 +12,10 @@ Pipline per image:
     2. Tesseract OCR -> raw text
     3. Postprocess: clean up whitespace and common OCR mistakes
 
+Music notes (♪ ♫) are found in the image by 'music_notes.py', because Tesseract can't read
+them. Tesseract gets such an image without its notes, and the notes are put back into the
+text where they stand in the image. Images without a note are read as before.
+
 Tesseract Config:
     - PSM 6: Assume a uniform block of text (best for subtitles)
     - OEM 3: Default engine (LSTM + legacy)
@@ -25,12 +29,16 @@ from __future__ import annotations
 
 import re
 import unicodedata
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from typing import Any
+from xml.etree import ElementTree
 
 import numpy as np
 import pytesseract
 from PIL import Image, ImageFilter, ImageOps
 
+from sup2srt.music_notes import MusicNote, find_music_notes
 from sup2srt.sup_decoder import DecodedImage
 
 
@@ -70,6 +78,19 @@ TEXT_PEAK_PERCENTILE = 99
 VISIBLE_ALPHA = 128
 MIN_TEXT_LUMA = 64
 
+# Music notes are looked for at these shares of the text's brightness, and in the binarized
+# image. The anti-aliased stem of a small note only shows at a low share, while a grey
+# outline glues the letters together there.
+NOTE_LUMA_FRACTIONS = (0.3, 0.5)
+
+# The width of a space, as a share of the height of a music note. Fonts differ, so this can't
+# always tell ♪♪ from ♪ ♪, but nothing else depends on it being exact.
+SPACE_WIDTH = 0.35
+
+# These signs stand directly before or after the music note that they enclose.
+OPENING = "([{\"'“‘«"
+CLOSING = ")]}\"'”’»"
+
 
 
 # -------------------------------------------------------------------------------
@@ -90,6 +111,18 @@ class OCRResult:
 # -------------------------------------------------------------------------------
 # Image Presprocessing;
 # -------------------------------------------------------------------------------
+def text_luma(gray: Image.Image, alpha: Image.Image) -> float | None:
+    """
+    Brightness of the text in one flattened greyscale image, None if it holds no readable text.
+    """
+    luma = np.asarray(gray)
+    visible = luma[np.asarray(alpha) >= VISIBLE_ALPHA]
+    if visible.size == 0: return None
+
+    peak = float(np.percentile(visible, TEXT_PEAK_PERCENTILE))
+    return peak if peak >= MIN_TEXT_LUMA else None
+
+
 def binary_threshold(gray: Image.Image, alpha: Image.Image) -> int:
     """
     Binarization threshold (applied after inversion) for one flattened greyscale image.
@@ -97,14 +130,20 @@ def binary_threshold(gray: Image.Image, alpha: Image.Image) -> int:
     BINARY_THRESHOLD for standard white text; higher for dim text, so that grey text
     still counts as text. See TEXT_LUMA_FRACTION.
     """
-    luma = np.asarray(gray)
-    visible = luma[np.asarray(alpha) >= VISIBLE_ALPHA]
-    if visible.size == 0: return BINARY_THRESHOLD
-
-    peak = float(np.percentile(visible, TEXT_PEAK_PERCENTILE))
-    if peak < MIN_TEXT_LUMA: return BINARY_THRESHOLD
+    peak = text_luma(gray, alpha)
+    if peak is None: return BINARY_THRESHOLD
 
     return max(BINARY_THRESHOLD, 255 - round(peak * TEXT_LUMA_FRACTION))
+
+
+def _flatten(image: Image.Image) -> tuple[Image.Image, Image.Image]:
+    """
+    Greyscale of a subtitle RGBA image on a black background, and its alpha channel.
+    """
+    alpha = image.split()[3]
+    bg = Image.new("RGBA", image.size, (0, 0, 0, 255))
+    bg.paste(image, mask=alpha)                 # Alpha channel as mask;
+    return bg.convert("L"), alpha               # L = greyscale;
 
 
 def _rgba_to_binary(image: Image.Image) -> Image.Image:
@@ -118,10 +157,7 @@ def _rgba_to_binary(image: Image.Image) -> Image.Image:
         4. Apply threshold -> pure black/white (adaptive for dim text)
     """
     # 1. Flatten alpha onto black background;
-    alpha = image.split()[3]
-    bg = Image.new("RGBA", image.size, (0, 0, 0, 255))
-    bg.paste(image, mask=alpha)                 # Alpha channel as mask;
-    gray = bg.convert("L")                      # L = greyscale;
+    gray, alpha = _flatten(image)
     threshold = binary_threshold(gray, alpha)
 
     # 2. Invert: bright subtitle text becomes dark;
@@ -139,8 +175,13 @@ def preprocess(image: Image.Image, upscale: float = UPSCALE_FACTOR) -> Image.Ima
 
     Returns a binary (black text on white background) PIL image, upscaled and sharpened, ready for Tesseract.
     """
-    binary = _rgba_to_binary(image)
+    return _enlarge(_rgba_to_binary(image), upscale)
 
+
+def _enlarge(binary: Image.Image, upscale: float) -> Image.Image:
+    """
+    Upscale and sharpen a binary image.
+    """
     # Upscale using LANCZOS for best quality with text;
     if upscale != 1.0:
         new_w = int(binary.width * upscale)
@@ -210,9 +251,18 @@ def run_ocr(image: Image.Image, lang: str = "eng", psm: int = PSM_BLOCK) -> str:
     :param psm:   Page segmentation mode (6 = block, 7 = single line)
     :return:      Raw Tesseract output string
     """
-    config = _build_tesseract_config(lang, psm)
+    return _run_tesseract(pytesseract.image_to_string, image, lang, psm)
+
+
+def _run_tesseract(
+        read: Callable[..., Any], image: Image.Image, lang: str, psm: int, extra: str = "", **options: Any
+) -> Any:
+    """
+    Call one of pytesseract's functions and translate its errors.
+    """
+    config = f"{_build_tesseract_config(lang, psm)} {extra}".strip()
     try:
-        return pytesseract.image_to_string(image, config=config)
+        return read(image, config=config, **options)
 
     except pytesseract.TesseractNotFoundError:
         raise TesseractNotFoundError("Tesseract is not installed or not in PATH.")
@@ -222,6 +272,161 @@ def run_ocr(image: Image.Image, lang: str = "eng", psm: int = PSM_BLOCK) -> str:
         if "Failed loading language" in msg or "Could not initialize tesseract" in msg:
             raise UnknownLanguageError(lang)
         raise
+
+
+
+# -------------------------------------------------------------------------------
+# Images with Music Notes;
+# -------------------------------------------------------------------------------
+@dataclass
+class _Row:
+    """
+    One row of an image: its characters (left side, right side, sign; words start with a space)
+    and its notes with their places.
+    """
+    top: float
+    bottom: float
+    characters: list[tuple[float, float, str]] = field(default_factory=list)
+    notes: list[tuple[float, MusicNote]] = field(default_factory=list)
+
+    def shared_with(self, note: MusicNote) -> float:
+        """
+        How much of a note's height this row covers. A row of dots or dashes counts as a full one.
+        """
+        height = note.bottom - note.top
+        missing = max(0.0, height - (self.bottom - self.top)) / 2
+        return (min(note.bottom, self.bottom + missing) - max(note.top, self.top - missing)) / height
+
+    def _characters_before(self, place: float) -> int:
+        """
+        How many characters stand before a place. Tesseract knows exactly where a row starts and
+        ends, but only roughly where a character inside it starts, so there the nearest one counts.
+        """
+        count = len(self.characters)
+        if not count or place <= self.characters[0][0]: return 0
+        if place >= self.characters[-1][1]: return count
+        return min(range(1, count), key=lambda number: abs(self.characters[number][0] - place), default=count)
+
+    def write(self) -> str:
+        """
+        The text with its notes, from left to right. There is a space next to a note, except
+        inside brackets or quotes and between notes that stand close together.
+        """
+        notes = sorted(self.notes, key=lambda placed: placed[1].left)
+        cuts = [0, *(self._characters_before(place) for place, _ in notes), len(self.characters)]
+        between = [
+            "".join(sign for _, _, sign in self.characters[low:high]).strip() for low, high in zip(cuts, cuts[1:])
+        ]
+        text = between[0]
+        for number, (_, note) in enumerate(notes):
+            if number and not between[number]:
+                apart = note.left - notes[number - 1][1].right >= SPACE_WIDTH * (note.bottom - note.top)
+            else:
+                apart = bool(text.split(" ")[-1].strip(OPENING))
+            text += " " * apart + note.sign
+
+            after = between[number + 1]
+            text += " " * bool(after.split(" ")[0].strip(CLOSING)) + after
+
+        return text
+
+
+def _find_notes(image: Image.Image) -> list[MusicNote]:
+    """
+    The music notes in a subtitle RGBA image.
+    """
+    gray, alpha = _flatten(image)
+    luma = text_luma(gray, alpha)
+    if luma is None: return []
+
+    binarized = 255 - binary_threshold(gray, alpha)
+    levels = [*(share * luma for share in NOTE_LUMA_FRACTIONS), binarized]
+    return find_music_notes(np.asarray(gray), levels)
+
+
+def _run_ocr_around_notes(
+        image: Image.Image, notes: list[MusicNote], lang: str, psm: int, upscale: float
+) -> str:
+    """
+    Run Tesseract OCR on a subtitle RGBA image without its music notes, and put them back into the text.
+    """
+    ink = np.asarray(_rgba_to_binary(image)) == 0
+    for note in notes:
+        ink[note.top : note.bottom, note.left : note.right] &= ~note.mask
+
+    ink, places = _close_gaps(ink, notes)
+    rows = _read_rows(ink, lang, psm, upscale) if ink.any() else []
+    for note, place in zip(notes, places):
+        row = min(rows, key=lambda row: abs(row.top + row.bottom - note.top - note.bottom), default=None)
+        if row is None or row.shared_with(note) < 1 / 3:
+            row = _Row(note.top, note.bottom)
+            rows.append(row)
+        row.notes.append((place, note))
+
+    rows.sort(key=lambda row: row.top + row.bottom)
+    return "\n".join(row.write() for row in rows)
+
+
+def _close_gaps(ink: np.ndarray, notes: list[MusicNote]) -> tuple[np.ndarray, list[float]]:
+    """
+    Move the text on both sides of a removed note together, as if there had never been one. Next to
+    a wide gap Tesseract runs words into each other, and in the gap it reads signs that aren't there.
+
+    :return: The image after that, and the place of each note in it
+    """
+    surplus = np.zeros_like(ink)
+    empty = np.flatnonzero(~ink.any(1))
+    gaps = []
+    for note in notes:
+        # The note's row goes on up to the next empty lines. If that includes some text above or
+        # below the note, then it is another row, set very close, and has no gap here to close;
+        top = int(empty[empty < note.top].max(initial=-1)) + 1
+        bottom = int(empty[empty >= note.bottom].min(initial=len(ink)))
+        text = ink[top:bottom].any(0)
+        before, after = np.flatnonzero(text[: note.left]), np.flatnonzero(text[note.right :])
+        end = start = (note.left + note.right) // 2
+        if len(before) and len(after) and not text[note.left : note.right].any():
+            # As near to each other as the note was to one of them, but never touching;
+            end, start = int(before[-1]) + 1, note.right + int(after[0])
+            least = round(SPACE_WIDTH / 2 * (note.bottom - note.top))
+            space = max(min(note.left - end, start - note.right), least)
+            surplus[top:bottom, end + space : start] = True
+        gaps.append(((note.top + note.bottom) // 2, end, start))
+
+    kept = ~surplus
+    places = [float(kept[line, :end].sum() + kept[line, end:start].sum() / 2) for line, end, start in gaps]
+    order = surplus.argsort(1, kind="stable")   # The surplus is empty, so it can go to the end;
+    return np.take_along_axis(ink, order, 1), places
+
+
+def _read_rows(ink: np.ndarray, lang: str, psm: int, upscale: float) -> list[_Row]:
+    """
+    The rows of text in a binary image, with the place of every character.
+    """
+    image = _enlarge(Image.fromarray(np.where(ink, 0, 255).astype(np.uint8)), upscale)
+    page = _run_tesseract(
+        pytesseract.image_to_pdf_or_hocr, image, lang, psm, "-c hocr_char_boxes=1", extension="hocr"
+    )
+
+    def box(element: ElementTree.Element) -> list[float]:
+        return [int(number) / upscale for number in re.findall(r"\d+", element.get("title", ""))[:4]]
+
+    rows: list[_Row] = []
+    for line in ElementTree.fromstring(page).iter():
+        words = [word for word in line if word.get("class") == "ocrx_word"]
+        if not words: continue
+
+        _, top, _, bottom = box(line)
+        rows.append(_Row(top, bottom))
+        for word in words:
+            space = " "
+            for character in word.iter():
+                if character.get("class") != "ocrx_cinfo": continue
+                left, _, right, _ = box(character)
+                rows[-1].characters.append((left, right, space + (character.text or "")))
+                space = ""
+
+    return rows
 
 
 
@@ -298,8 +503,11 @@ def ocr_image(
     :param upscale:     Upscale factor applied before OCR
     :return:            OCRResult with cleaned text and metadata
     """
-    preprocessed = preprocess(decoded.image, upscale=upscale)
-    raw = run_ocr(preprocessed, lang=lang, psm=psm)
+    notes = _find_notes(decoded.image)
+    if notes:
+        raw = _run_ocr_around_notes(decoded.image, notes, lang, psm, upscale)
+    else:
+        raw = run_ocr(preprocess(decoded.image, upscale=upscale), lang=lang, psm=psm)
     text = postprocess(raw)
 
     return OCRResult(
